@@ -1,0 +1,400 @@
+import 'dart:math' as math;
+
+import 'package:flutter/material.dart';
+import 'package:flutter_map/flutter_map.dart';
+import 'package:latlong2/latlong.dart';
+import 'utility/tile_provider.dart';
+
+void main() => runApp(const MyApp());
+
+/////////////////////////////////////////////////////////////////////////
+
+class MyApp extends StatelessWidget {
+  const MyApp({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return const MaterialApp(debugShowCheckedModeBanner: false, home: MapArrowStationSamplePage());
+  }
+}
+
+/////////////////////////////////////////////////////////////////////////
+
+class MapArrowStationSamplePage extends StatefulWidget {
+  const MapArrowStationSamplePage({super.key});
+
+  @override
+  State<MapArrowStationSamplePage> createState() => _MapArrowStationSamplePageState();
+}
+
+class _MapArrowStationSamplePageState extends State<MapArrowStationSamplePage> {
+  final MapController _mapController = MapController();
+
+  final GlobalKey _stackKey = GlobalKey();
+  final GlobalKey _mapKey = GlobalKey();
+
+  final List<String> stations = <String>['上野', '品川', '東京', '渋谷', '新宿'];
+
+  final Map<String, LatLng> stationLatLng = <String, LatLng>{
+    '上野': const LatLng(35.714167, 139.777778),
+    '品川': const LatLng(35.628471, 139.738760),
+    '東京': const LatLng(35.681236, 139.767125),
+    '渋谷': const LatLng(35.658034, 139.701636),
+    '新宿': const LatLng(35.690921, 139.700258),
+  };
+
+  final Map<String, GlobalKey> _cardKeys = <String, GlobalKey>{};
+
+  String? _selected;
+
+  Offset? _fromPoint;
+  Offset? _toPoint;
+
+  bool _recalcScheduled = false;
+
+  ///
+  @override
+  void initState() {
+    super.initState();
+
+    /// 駅数分Key生成
+    for (final String s in stations) {
+      _cardKeys[s] = GlobalKey(debugLabel: 'card_$s');
+    }
+
+    WidgetsBinding.instance.addPostFrameCallback((_) => _recalcArrowPoints());
+  }
+
+  ///
+  void _onTapStation(String s) {
+    setState(() {
+      _selected = (_selected == s) ? null : s;
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) => _recalcArrowPoints());
+  }
+
+  ///
+  void _clear() {
+    setState(() {
+      _selected = null;
+      _fromPoint = null;
+      _toPoint = null;
+    });
+  }
+
+  ///
+  void _scheduleRecalc() {
+    if (_selected == null) {
+      return;
+    }
+    if (_recalcScheduled) {
+      return;
+    }
+
+    _recalcScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _recalcScheduled = false;
+      if (!mounted) {
+        return;
+      }
+      _recalcArrowPoints();
+    });
+  }
+
+  ///
+  Offset? _anchorInStack(GlobalKey key, {required Offset anchor}) {
+    final BuildContext? targetCtx = key.currentContext;
+    final BuildContext? stackCtx = _stackKey.currentContext;
+    if (targetCtx == null || stackCtx == null) {
+      return null;
+    }
+
+    final RenderBox? targetRo = targetCtx.findRenderObject() as RenderBox?;
+    final RenderBox? stackRo = stackCtx.findRenderObject() as RenderBox?;
+    if (targetRo == null || stackRo == null) {
+      return null;
+    }
+
+    final Size size = targetRo.size;
+    final Offset global = targetRo.localToGlobal(Offset(size.width * anchor.dx, size.height * anchor.dy));
+    return stackRo.globalToLocal(global);
+  }
+
+  ///
+  Offset? _latLngToStackPoint(LatLng latLng) {
+    final BuildContext? stackCtx = _stackKey.currentContext;
+    final BuildContext? mapCtx = _mapKey.currentContext;
+    if (stackCtx == null || mapCtx == null) {
+      return null;
+    }
+
+    final RenderBox? stackRo = stackCtx.findRenderObject() as RenderBox?;
+    final RenderBox? mapRo = mapCtx.findRenderObject() as RenderBox?;
+    if (stackRo == null || mapRo == null) {
+      return null;
+    }
+
+    final Offset mapTopLeftGlobal = mapRo.localToGlobal(Offset.zero);
+    final Offset mapTopLeftInStack = stackRo.globalToLocal(mapTopLeftGlobal);
+
+    final MapCamera camera = _mapController.camera;
+    final math.Point<double> p = camera.latLngToScreenPoint(latLng);
+
+    return mapTopLeftInStack + Offset(p.x, p.y);
+  }
+
+  ///
+  void _recalcArrowPoints() {
+    if (_selected == null) {
+      setState(() {
+        _fromPoint = null;
+        _toPoint = null;
+      });
+      return;
+    }
+
+    final LatLng? targetLatLng = stationLatLng[_selected!];
+    if (targetLatLng == null) {
+      return;
+    }
+
+    final Offset? to = _latLngToStackPoint(targetLatLng);
+    if (to == null) {
+      return;
+    }
+
+    final BuildContext? cardCtx = _cardKeys[_selected!]!.currentContext;
+    final BuildContext? stackCtx = _stackKey.currentContext;
+    if (cardCtx == null || stackCtx == null) {
+      return;
+    }
+
+    final RenderBox cardRo = cardCtx.findRenderObject()! as RenderBox;
+    final RenderBox stackRo = stackCtx.findRenderObject()! as RenderBox;
+
+    // カード中心（stack座標）
+    final Offset cardCenter = stackRo.globalToLocal(cardRo.localToGlobal(cardRo.size.center(Offset.zero)));
+
+    // カード左右端（stack座標）
+    final Offset cardLeft = stackRo.globalToLocal(cardRo.localToGlobal(Offset(0, cardRo.size.height * 0.5)));
+    final Offset cardRight = stackRo.globalToLocal(
+      cardRo.localToGlobal(Offset(cardRo.size.width, cardRo.size.height * 0.5)),
+    );
+
+    // ⭐️ チラつき防止のマージン
+    const double margin = 6.0;
+
+    // ⭐️ 左右判定（駅がカードより左/右にある場合）
+    final bool isTargetRight = to.dx > cardRight.dx + margin;
+    final bool isTargetLeft = to.dx < cardLeft.dx - margin;
+
+    // ⭐️ 右でも左でもない場合は上下判定
+    final bool isTargetAbove = to.dy < cardCenter.dy;
+
+    final Offset anchor = isTargetRight
+        ? const Offset(1.0, 0.5) // 右辺中央
+        : isTargetLeft
+        ? const Offset(0.0, 0.5) // 左辺中央  ★追加
+        : (isTargetAbove ? const Offset(0.5, 0.0) : const Offset(0.5, 1.0)); // 上辺 or 下辺
+
+    final Offset? from = _anchorInStack(_cardKeys[_selected!]!, anchor: anchor);
+
+    setState(() {
+      _fromPoint = from;
+      _toPoint = to;
+    });
+  }
+
+  ///
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('List<String>駅管理版'),
+        actions: <Widget>[
+          IconButton(icon: const Icon(Icons.refresh), onPressed: () => _recalcArrowPoints()),
+          IconButton(icon: const Icon(Icons.clear), onPressed: _clear),
+        ],
+      ),
+      body: SafeArea(
+        child: Stack(
+          key: _stackKey,
+          children: <Widget>[
+            Positioned.fill(
+              child: FlutterMap(
+                key: _mapKey,
+                mapController: _mapController,
+                options: MapOptions(
+                  initialCenter: stationLatLng['東京']!,
+                  initialZoom: 12.5,
+                  onPositionChanged: (_, __) => _scheduleRecalc(),
+                ),
+                children: <Widget>[
+                  TileLayer(
+                    urlTemplate: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+                    tileProvider: CachedTileProvider(),
+                    userAgentPackageName: 'com.example.app',
+                  ),
+                  MarkerLayer(
+                    markers: <Marker>[
+                      for (final String s in stations)
+                        Marker(
+                          point: stationLatLng[s]!,
+                          width: 140,
+                          height: 40,
+                          child: _StationMarker(label: s, selected: _selected == s),
+                        ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+
+            Positioned(
+              top: 0,
+              right: 0,
+              bottom: 0,
+              child: SafeArea(
+                child: Padding(
+                  padding: const EdgeInsets.only(right: 12),
+                  child: Align(
+                    alignment: Alignment.centerRight,
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.end,
+                      children: <Widget>[
+                        for (final String s in stations) ...<Widget>[
+                          _StationCard(
+                            key: _cardKeys[s],
+                            label: s,
+                            selected: _selected == s,
+                            onTap: () => _onTapStation(s),
+                          ),
+                          const SizedBox(height: 10),
+                        ],
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+
+            IgnorePointer(
+              child: CustomPaint(
+                size: Size.infinite,
+                painter: _StraightArrowPainter(fromPoint: _fromPoint, toPoint: _toPoint),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/////////////////////////////////////////////////////////////////////////
+
+class _StationCard extends StatelessWidget {
+  const _StationCard({super.key, required this.label, required this.selected, required this.onTap});
+
+  final String label;
+  final bool selected;
+  final VoidCallback onTap;
+
+  ///
+  @override
+  Widget build(BuildContext context) {
+    return Material(
+      color: selected ? Colors.yellowAccent : Colors.white,
+      borderRadius: BorderRadius.circular(12),
+      elevation: selected ? 6 : 2,
+      child: InkWell(
+        borderRadius: BorderRadius.circular(12),
+        onTap: onTap,
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: selected ? Colors.black : Colors.black26, width: 2),
+          ),
+          child: Text(label, style: const TextStyle(fontWeight: FontWeight.bold)),
+        ),
+      ),
+    );
+  }
+}
+
+/////////////////////////////////////////////////////////////////////////
+
+class _StationMarker extends StatelessWidget {
+  const _StationMarker({required this.label, required this.selected});
+
+  final String label;
+  final bool selected;
+
+  ///
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+      decoration: BoxDecoration(
+        color: selected ? Colors.orangeAccent : Colors.white,
+        borderRadius: BorderRadius.circular(999),
+        border: Border.all(width: 2),
+      ),
+      child: Text(label, style: const TextStyle(fontWeight: FontWeight.bold)),
+    );
+  }
+}
+
+/////////////////////////////////////////////////////////////////////////
+
+class _StraightArrowPainter extends CustomPainter {
+  _StraightArrowPainter({required this.fromPoint, required this.toPoint});
+
+  final Offset? fromPoint;
+  final Offset? toPoint;
+
+  ///
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (fromPoint == null || toPoint == null) {
+      return;
+    }
+
+    final Paint border = Paint()
+      ..color = Colors.black
+      ..strokeWidth = 10
+      ..strokeCap = StrokeCap.round;
+
+    final Paint stroke = Paint()
+      ..color = Colors.redAccent
+      ..strokeWidth = 6
+      ..strokeCap = StrokeCap.round;
+
+    canvas.drawLine(fromPoint!, toPoint!, border);
+    canvas.drawLine(fromPoint!, toPoint!, stroke);
+
+    _drawHead(canvas, border);
+    _drawHead(canvas, stroke);
+  }
+
+  ///
+  void _drawHead(Canvas canvas, Paint paint) {
+    final double angle = math.atan2(toPoint!.dy - fromPoint!.dy, toPoint!.dx - fromPoint!.dx);
+    const double len = 22.0;
+    const double ang = 0.65;
+
+    final Offset p1 = Offset(toPoint!.dx - len * math.cos(angle - ang), toPoint!.dy - len * math.sin(angle - ang));
+    final Offset p2 = Offset(toPoint!.dx - len * math.cos(angle + ang), toPoint!.dy - len * math.sin(angle + ang));
+
+    canvas.drawLine(toPoint!, p1, paint);
+    canvas.drawLine(toPoint!, p2, paint);
+  }
+
+  ///
+  @override
+  bool shouldRepaint(covariant _StraightArrowPainter oldDelegate) {
+    return oldDelegate.fromPoint != fromPoint || oldDelegate.toPoint != toPoint;
+  }
+}
